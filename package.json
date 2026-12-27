@@ -1,0 +1,16 @@
+{
+  "name": "tomato-delivery-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tomato — High-throughput real-time food delivery dispatch platform",
+  "scripts": {
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix backend run build && npm --prefix frontend run build",
+    "test": "npm --prefix backend test",
+    "migrate": "npm --prefix backend run migrate",
+    "simulator": "npx --yes tsx scripts/simulator.ts",
+    "docker:up": "docker compose up --build -d",
+    "docker:down": "docker compose down -v"
+  }
+}
