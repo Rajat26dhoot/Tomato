@@ -51,6 +51,40 @@ export async function ordersRoutes(fastify: FastifyInstance) {
         tags: ['Orders'],
         summary: 'Create an order (requires Idempotency-Key header)',
         security: [{ bearerAuth: [] }],
+        headers: {
+          type: 'object',
+          properties: {
+            'idempotency-key': { type: 'string', description: 'Unique idempotency key per order' },
+          },
+        },
+        body: {
+          type: 'object',
+          required: ['restaurant_id'],
+          properties: {
+            restaurant_id: { type: 'string', format: 'uuid' },
+            total: { type: 'number', exclusiveMinimum: 0 },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['name', 'qty', 'price'],
+                properties: {
+                  name: { type: 'string' },
+                  qty: { type: 'integer', minimum: 1 },
+                  price: { type: 'number', minimum: 0 },
+                },
+              },
+            },
+            dropoff_location: {
+              type: 'object',
+              properties: { lat: { type: 'number' }, lng: { type: 'number' } },
+            },
+            pickup_location: {
+              type: 'object',
+              properties: { lat: { type: 'number' }, lng: { type: 'number' } },
+            },
+          },
+        },
       },
     },
     async (request, reply) => {
@@ -106,6 +140,11 @@ export async function ordersRoutes(fastify: FastifyInstance) {
         tags: ['Orders'],
         summary: 'Get order details by ID',
         security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: { id: { type: 'string', format: 'uuid' } },
+        },
       },
     },
     async (request) => {
@@ -122,6 +161,18 @@ export async function ordersRoutes(fastify: FastifyInstance) {
         tags: ['Orders'],
         summary: 'Transition order status through the strict state machine',
         security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: { id: { type: 'string', format: 'uuid' } },
+        },
+        body: {
+          type: 'object',
+          required: ['status'],
+          properties: {
+            status: { type: 'string', enum: ['ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED'] },
+          },
+        },
       },
     },
     async (request) => {

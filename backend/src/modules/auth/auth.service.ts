@@ -221,127 +221,140 @@ export async function provisionEvalActors(fastify: FastifyInstance, input: EvalA
 
   const redisPipeline = redis.pipeline();
 
-  // Seed Riders
-  for (let i = 0; i < input.riders; i++) {
-    const email = `eval-rider-${runTag}-${i}@tomato.test`;
-    const name = `${RIDER_FIRST_NAMES[i % RIDER_FIRST_NAMES.length]} #${i + 1}`;
-    // Place riders very close to `near` when spread is small or first few riders
-    const radius = input.riders <= 5 ? 0.35 : spreadKm;
-    const pt = randomNearbyPoint(input.near, radius);
-
-    const [user] = await db
-      .insert(users)
-      .values({ email, passwordHash: dummyHash, role: 'rider', name })
-      .returning();
-
-    const [rider] = await db
-      .insert(riders)
-      .values({
-        userId: user.id,
-        name,
-        capacity: input.rider_capacity,
-        activeLoad: 0,
-        isOnline: true,
-        lastPingAt: now,
-        lastLat: pt.lat,
-        lastLng: pt.lng,
-        lastSpeedKmh: 26,
-      })
-      .returning();
-
-    redisPipeline.geoadd(REDIS_KEYS.RIDERS_GEO, pt.lng, pt.lat, rider.id);
-    redisPipeline.set(`${REDIS_KEYS.RIDER_HEARTBEAT_PREFIX}${rider.id}`, String(nowMs), 'EX', heartbeatTtlSec);
-    redisPipeline.zadd(REDIS_KEYS.RIDERS_LAST_SEEN, nowMs, rider.id);
-    redisPipeline.hset(`${REDIS_KEYS.RIDER_META_PREFIX}${rider.id}`, {
-      lat: String(pt.lat),
-      lng: String(pt.lng),
-      speed_kmh: '26',
-      updated_at: now.toISOString(),
-    });
-    redisPipeline.expire(`${REDIS_KEYS.RIDER_META_PREFIX}${rider.id}`, 300);
-
-    const token = buildToken(fastify, {
-      sub: user.id,
-      role: 'rider',
-      actorId: rider.id,
-      email,
-      name,
-    });
-
-    resultRiders.push({
-      id: rider.id,
-      token,
-      capacity: rider.capacity,
-    });
-  }
-
+  // Seed Riders (batch insert for fast 100+ actor provisioning)
   if (input.riders > 0) {
+    const riderRadius = input.riders <= 5 ? 0.35 : spreadKm;
+    const riderPlans = Array.from({ length: input.riders }, (_, i) => ({
+      email: `eval-rider-${runTag}-${i}@tomato.test`,
+      name: `${RIDER_FIRST_NAMES[i % RIDER_FIRST_NAMES.length]} #${i + 1}`,
+      pt: randomNearbyPoint(input.near, riderRadius),
+    }));
+
+    const insertedUsers = await db
+      .insert(users)
+      .values(riderPlans.map((p) => ({ email: p.email, passwordHash: dummyHash, role: 'rider' as const, name: p.name })))
+      .returning();
+
+    const insertedRiders = await db
+      .insert(riders)
+      .values(
+        insertedUsers.map((u, i) => ({
+          userId: u.id,
+          name: riderPlans[i].name,
+          capacity: input.rider_capacity,
+          activeLoad: 0,
+          isOnline: true,
+          lastPingAt: now,
+          lastLat: riderPlans[i].pt.lat,
+          lastLng: riderPlans[i].pt.lng,
+          lastSpeedKmh: 26,
+        })),
+      )
+      .returning();
+
+    for (let i = 0; i < insertedRiders.length; i++) {
+      const rider = insertedRiders[i];
+      const u = insertedUsers[i];
+      const pt = riderPlans[i].pt;
+
+      redisPipeline.geoadd(REDIS_KEYS.RIDERS_GEO, pt.lng, pt.lat, rider.id);
+      redisPipeline.set(`${REDIS_KEYS.RIDER_HEARTBEAT_PREFIX}${rider.id}`, String(nowMs), 'EX', heartbeatTtlSec);
+      redisPipeline.zadd(REDIS_KEYS.RIDERS_LAST_SEEN, nowMs, rider.id);
+      redisPipeline.hset(`${REDIS_KEYS.RIDER_META_PREFIX}${rider.id}`, {
+        lat: String(pt.lat),
+        lng: String(pt.lng),
+        speed_kmh: '26',
+        is_online: '1',
+        capacity: String(rider.capacity),
+        active_load: '0',
+        updated_at: now.toISOString(),
+      });
+      redisPipeline.expire(`${REDIS_KEYS.RIDER_META_PREFIX}${rider.id}`, Math.max(300, heartbeatTtlSec * 3));
+      redisPipeline.set(`${REDIS_KEYS.RIDER_PG_SYNC_PREFIX}${rider.id}`, '1', 'EX', config.PG_LOCATION_SYNC_INTERVAL_SEC);
+
+      const token = buildToken(fastify, {
+        sub: u.id,
+        role: 'rider',
+        actorId: rider.id,
+        email: u.email,
+        name: u.name,
+      });
+
+      resultRiders.push({
+        id: rider.id,
+        token,
+        capacity: rider.capacity,
+      });
+    }
+
     await redisPipeline.exec();
-    // Register supply in surge zone
     for (const r of resultRiders.slice(0, Math.min(resultRiders.length, 100))) {
       await recordRiderInZone(input.near.lat, input.near.lng, r.id);
     }
   }
 
-  // Seed Restaurants
-  for (let i = 0; i < input.restaurants; i++) {
-    const email = `eval-rest-${runTag}-${i}@tomato.test`;
-    const baseName = RESTAURANT_NAMES[i % RESTAURANT_NAMES.length];
-    const name = `${baseName} ${i + 1}`;
-    const radius = input.restaurants <= 3 ? 0.25 : spreadKm * 0.85;
-    const pt = randomNearbyPoint(input.near, radius);
+  // Seed Restaurants (batch insert)
+  if (input.restaurants > 0) {
+    const restRadius = input.restaurants <= 3 ? 0.25 : spreadKm * 0.85;
+    const restPlans = Array.from({ length: input.restaurants }, (_, i) => ({
+      email: `eval-rest-${runTag}-${i}@tomato.test`,
+      name: `${RESTAURANT_NAMES[i % RESTAURANT_NAMES.length]} ${i + 1}`,
+      pt: randomNearbyPoint(input.near, restRadius),
+    }));
 
-    const [user] = await db
+    const insertedUsers = await db
       .insert(users)
-      .values({ email, passwordHash: dummyHash, role: 'restaurant', name })
+      .values(restPlans.map((p) => ({ email: p.email, passwordHash: dummyHash, role: 'restaurant' as const, name: p.name })))
       .returning();
 
-    const [restaurant] = await db
+    const insertedRests = await db
       .insert(restaurants)
-      .values({
-        userId: user.id,
-        name,
-        lat: pt.lat,
-        lng: pt.lng,
-      })
+      .values(
+        insertedUsers.map((u, i) => ({
+          userId: u.id,
+          name: restPlans[i].name,
+          lat: restPlans[i].pt.lat,
+          lng: restPlans[i].pt.lng,
+        })),
+      )
       .returning();
 
-    const token = buildToken(fastify, {
-      sub: user.id,
-      role: 'restaurant',
-      actorId: restaurant.id,
-      email,
-      name,
-    });
-
-    resultRestaurants.push({
-      id: restaurant.id,
-      token,
-    });
+    for (let i = 0; i < insertedRests.length; i++) {
+      const restaurant = insertedRests[i];
+      const u = insertedUsers[i];
+      const token = buildToken(fastify, {
+        sub: u.id,
+        role: 'restaurant',
+        actorId: restaurant.id,
+        email: u.email,
+        name: u.name,
+      });
+      resultRestaurants.push({ id: restaurant.id, token });
+    }
   }
 
-  // Seed Customers
-  for (let i = 0; i < input.customers; i++) {
-    const email = `eval-cust-${runTag}-${i}@tomato.test`;
-    const name = `Customer ${runTag}-${i + 1}`;
+  // Seed Customers (batch insert)
+  if (input.customers > 0) {
+    const custPlans = Array.from({ length: input.customers }, (_, i) => ({
+      email: `eval-cust-${runTag}-${i}@tomato.test`,
+      name: `Customer ${runTag}-${i + 1}`,
+    }));
 
-    const [user] = await db
+    const insertedUsers = await db
       .insert(users)
-      .values({ email, passwordHash: dummyHash, role: 'customer', name })
+      .values(custPlans.map((p) => ({ email: p.email, passwordHash: dummyHash, role: 'customer' as const, name: p.name })))
       .returning();
 
-    const token = buildToken(fastify, {
-      sub: user.id,
-      role: 'customer',
-      actorId: user.id,
-      email,
-      name,
-    });
-
-    resultCustomers.push({
-      id: user.id,
-      token,
-    });
+    for (const user of insertedUsers) {
+      const token = buildToken(fastify, {
+        sub: user.id,
+        role: 'customer',
+        actorId: user.id,
+        email: user.email,
+        name: user.name,
+      });
+      resultCustomers.push({ id: user.id, token });
+    }
   }
 
   await recordAuditEvent({

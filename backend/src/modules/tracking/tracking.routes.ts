@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../shared/db/client.js';
 import { orders, riders } from '../../shared/db/schema.js';
-import { createSubscriberClient } from '../../shared/redis/client.js';
+import { createSubscriberClient, redis } from '../../shared/redis/client.js';
 import { REDIS_KEYS } from '../../shared/geo/constants.js';
 import { Errors } from '../../shared/errors.js';
 import { authenticateQueryOrHeader, requireRoles } from '../auth/auth.service.js';
@@ -19,6 +19,15 @@ export async function trackingRoutes(fastify: FastifyInstance) {
         summary: 'Live Server-Sent Events tracking stream for an order',
         description:
           'Auth via Authorization: Bearer <token> or ?token=<jwt>. Emits initial snapshot, Redis Pub/Sub updates, and 15s keep-alive heartbeats.',
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: { id: { type: 'string', format: 'uuid' } },
+        },
+        querystring: {
+          type: 'object',
+          properties: { token: { type: 'string', description: 'Optional JWT when Authorization header is omitted' } },
+        },
       },
     },
     async (request, reply) => {
@@ -41,14 +50,31 @@ export async function trackingRoutes(fastify: FastifyInstance) {
       }
 
       let riderLocation: { lat: number; lng: number } | null = null;
+      let liveEtaSeconds = order.etaSeconds;
       if (order.assignedRiderId) {
-        const [r] = await db
-          .select({ lastLat: riders.lastLat, lastLng: riders.lastLng })
-          .from(riders)
-          .where(eq(riders.id, order.assignedRiderId))
-          .limit(1);
-        if (r?.lastLat != null && r?.lastLng != null) {
-          riderLocation = { lat: r.lastLat, lng: r.lastLng };
+        const [meta, liveRaw] = await Promise.all([
+          redis.hgetall(`${REDIS_KEYS.RIDER_META_PREFIX}${order.assignedRiderId}`),
+          redis.get(`${REDIS_KEYS.ORDER_LIVE_PREFIX}${order.id}`),
+        ]);
+        if (meta.lat && meta.lng) {
+          riderLocation = { lat: Number(meta.lat), lng: Number(meta.lng) };
+        } else {
+          const [r] = await db
+            .select({ lastLat: riders.lastLat, lastLng: riders.lastLng })
+            .from(riders)
+            .where(eq(riders.id, order.assignedRiderId))
+            .limit(1);
+          if (r?.lastLat != null && r?.lastLng != null) {
+            riderLocation = { lat: r.lastLat, lng: r.lastLng };
+          }
+        }
+        if (liveRaw) {
+          try {
+            const parsed = JSON.parse(liveRaw) as { eta_seconds?: number };
+            if (typeof parsed.eta_seconds === 'number') liveEtaSeconds = parsed.eta_seconds;
+          } catch {
+            // ignore
+          }
         }
       }
 
@@ -61,7 +87,7 @@ export async function trackingRoutes(fastify: FastifyInstance) {
         pickup_location: { lat: order.pickupLat, lng: order.pickupLng },
         dropoff_location: { lat: order.dropoffLat, lng: order.dropoffLng },
         batch_id: order.batchId,
-        eta_seconds: order.etaSeconds,
+        eta_seconds: liveEtaSeconds,
         updated_at: order.updatedAt.toISOString(),
       };
 

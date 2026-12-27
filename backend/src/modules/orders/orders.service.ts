@@ -11,8 +11,9 @@ import {
   type OrderStatus,
 } from '../../shared/db/schema.js';
 import { Errors } from '../../shared/errors.js';
-import { AVERAGE_PREP_SECONDS } from '../../shared/geo/constants.js';
+import { AVERAGE_PREP_SECONDS, REDIS_KEYS } from '../../shared/geo/constants.js';
 import { estimateEtaSeconds } from '../../shared/geo/math.js';
+import { redis } from '../../shared/redis/client.js';
 import { getZoneSurgeMultiplier, recordDemandInZone } from '../../shared/redis/surge.js';
 import { publishOrderTrackEvent, recordAuditEvent } from '../../shared/redis/auditStream.js';
 import { cancelOfferTimeout, enqueueDispatchOrder } from '../dispatch/dispatch.queue.js';
@@ -171,6 +172,9 @@ export async function createOrderIdempotent(
 
   // Create order + audit event + idempotency record in a single ACID transaction
   const result = await db.transaction(async (tx) => {
+    // Serialize concurrent requests sharing the same (actorId, idempotencyKey)
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`${actorId}:${idempotencyKey}`}))`);
+
     // Re-check inside transaction to handle concurrent identical retries
     const [dup] = await tx
       .select()
@@ -300,10 +304,31 @@ export async function getOrderById(orderId: string, user: JwtPayload): Promise<O
   let rider: typeof riders.$inferSelect | null = null;
   if (order.assignedRiderId) {
     const [r] = await db.select().from(riders).where(eq(riders.id, order.assignedRiderId)).limit(1);
-    rider = r ?? null;
+    if (r) {
+      const meta = await redis.hgetall(`${REDIS_KEYS.RIDER_META_PREFIX}${r.id}`).catch(() => ({} as Record<string, string>));
+      rider = {
+        ...r,
+        lastLat: meta.lat ? Number(meta.lat) : r.lastLat,
+        lastLng: meta.lng ? Number(meta.lng) : r.lastLng,
+        isOnline: meta.is_online ? meta.is_online === '1' : r.isOnline,
+      };
+    }
   }
 
-  return serializeOrder(order, restaurant, rider);
+  let effectiveOrder = order;
+  const liveRaw = await redis.get(`${REDIS_KEYS.ORDER_LIVE_PREFIX}${order.id}`).catch(() => null);
+  if (liveRaw) {
+    try {
+      const parsed = JSON.parse(liveRaw) as { eta_seconds?: number };
+      if (typeof parsed.eta_seconds === 'number') {
+        effectiveOrder = { ...order, etaSeconds: parsed.eta_seconds };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return serializeOrder(effectiveOrder, restaurant, rider);
 }
 
 export async function listOrders(
@@ -534,6 +559,19 @@ export async function transitionOrderStatus(
   // Side effects OUTSIDE the DB transaction
   for (const offerId of offersToCancel) {
     await cancelOfferTimeout(offerId);
+  }
+
+  if ((targetStatus === 'DELIVERED' || targetStatus === 'CANCELLED') && updatedDto.assigned_rider) {
+    await redis
+      .hset(
+        `${REDIS_KEYS.RIDER_META_PREFIX}${updatedDto.assigned_rider.id}`,
+        'active_load',
+        String(updatedDto.assigned_rider.active_load),
+      )
+      .catch(() => {});
+  }
+  if (targetStatus === 'DELIVERED' || targetStatus === 'CANCELLED') {
+    await redis.del(`${REDIS_KEYS.ORDER_LIVE_PREFIX}${orderId}`).catch(() => {});
   }
 
   if (shouldEnqueueDispatch) {

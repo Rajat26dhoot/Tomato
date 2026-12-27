@@ -5,6 +5,8 @@ import { db } from '../../shared/db/client.js';
 import { riders } from '../../shared/db/schema.js';
 import { Errors } from '../../shared/errors.js';
 import { authenticate } from '../auth/auth.service.js';
+import { redis } from '../../shared/redis/client.js';
+import { REDIS_KEYS } from '../../shared/geo/constants.js';
 import { ingestRiderLocation } from './locations.service.js';
 
 const locationSchema = z.object({
@@ -22,6 +24,20 @@ export async function locationsRoutes(fastify: FastifyInstance) {
         tags: ['Locations'],
         summary: 'Ingest rider GPS ping into Redis GEO + heartbeat TTL + ETA recalculation',
         security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: { id: { type: 'string', format: 'uuid' } },
+        },
+        body: {
+          type: 'object',
+          required: ['lat', 'lng'],
+          properties: {
+            lat: { type: 'number', minimum: -90, maximum: 90 },
+            lng: { type: 'number', minimum: -180, maximum: 180 },
+            speed_kmh: { type: 'number', minimum: 0, maximum: 150 },
+          },
+        },
       },
     },
     async (request) => {
@@ -50,16 +66,17 @@ export async function locationsRoutes(fastify: FastifyInstance) {
       const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
       const [rider] = await db.select().from(riders).where(eq(riders.id, id)).limit(1);
       if (!rider) throw Errors.notFound('Rider', id);
+      const meta = await redis.hgetall(`${REDIS_KEYS.RIDER_META_PREFIX}${id}`);
       return {
         id: rider.id,
         name: rider.name,
         capacity: rider.capacity,
         active_load: rider.activeLoad,
-        is_online: rider.isOnline,
-        lat: rider.lastLat,
-        lng: rider.lastLng,
-        speed_kmh: rider.lastSpeedKmh,
-        last_ping_at: rider.lastPingAt?.toISOString() ?? null,
+        is_online: meta.is_online ? meta.is_online === '1' : rider.isOnline,
+        lat: meta.lat ? Number(meta.lat) : rider.lastLat,
+        lng: meta.lng ? Number(meta.lng) : rider.lastLng,
+        speed_kmh: meta.speed_kmh ? Number(meta.speed_kmh) : rider.lastSpeedKmh,
+        last_ping_at: meta.updated_at || (rider.lastPingAt?.toISOString() ?? null),
       };
     },
   );

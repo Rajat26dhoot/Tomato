@@ -22,99 +22,142 @@ export async function ingestRiderLocation(riderId: string, input: LocationPingIn
   const heartbeatTtlSec = Math.max(5, Math.ceil(config.RIDER_OFFLINE_MS / 1000));
   const speedKmh = input.speed_kmh ?? 26;
 
-  // Verify rider exists (fast PK lookup)
-  const [rider] = await db
-    .select({
-      id: riders.id,
-      isOnline: riders.isOnline,
-      capacity: riders.capacity,
-      activeLoad: riders.activeLoad,
-    })
-    .from(riders)
-    .where(eq(riders.id, riderId))
-    .limit(1);
+  // Hot-path lookup: check Redis rider metadata first to avoid a Postgres SELECT on every 5s ping
+  const metaKey = `${REDIS_KEYS.RIDER_META_PREFIX}${riderId}`;
+  const cachedMeta = await redis.hgetall(metaKey);
 
-  if (!rider) {
-    throw Errors.notFound('Rider', riderId);
+  let wasOnline = cachedMeta.is_online === '1';
+  let capacity = cachedMeta.capacity ? Number(cachedMeta.capacity) : 0;
+  let activeLoad = cachedMeta.active_load !== undefined ? Number(cachedMeta.active_load) : -1;
+
+  if (!cachedMeta.capacity || activeLoad < 0) {
+    const [rider] = await db
+      .select({
+        id: riders.id,
+        isOnline: riders.isOnline,
+        capacity: riders.capacity,
+        activeLoad: riders.activeLoad,
+      })
+      .from(riders)
+      .where(eq(riders.id, riderId))
+      .limit(1);
+
+    if (!rider) {
+      throw Errors.notFound('Rider', riderId);
+    }
+
+    wasOnline = rider.isOnline;
+    capacity = rider.capacity;
+    activeLoad = rider.activeLoad;
   }
 
-  // Hot path writes directly to Redis (avoids hammering Postgres on every 5s ping)
+  // Hot path writes directly to Redis (O(log N) GEOADD + ZADD + HSET in one pipeline)
   const pipeline = redis.pipeline();
   pipeline.geoadd(REDIS_KEYS.RIDERS_GEO, input.lng, input.lat, riderId);
   pipeline.set(`${REDIS_KEYS.RIDER_HEARTBEAT_PREFIX}${riderId}`, String(nowMs), 'EX', heartbeatTtlSec);
   pipeline.zadd(REDIS_KEYS.RIDERS_LAST_SEEN, nowMs, riderId);
-  pipeline.hset(`${REDIS_KEYS.RIDER_META_PREFIX}${riderId}`, {
+  pipeline.hset(metaKey, {
     lat: String(input.lat),
     lng: String(input.lng),
     speed_kmh: String(speedKmh),
+    is_online: '1',
+    capacity: String(capacity),
+    active_load: String(activeLoad),
     updated_at: now.toISOString(),
   });
-  pipeline.expire(`${REDIS_KEYS.RIDER_META_PREFIX}${riderId}`, Math.max(120, heartbeatTtlSec * 2));
+  pipeline.expire(metaKey, Math.max(300, heartbeatTtlSec * 3));
   await pipeline.exec();
 
   // Update surge supply bucket
   await recordRiderInZone(input.lat, input.lng, riderId);
 
-  // Sync Postgres asynchronously for rider coordinates & online status
-  await db
-    .update(riders)
-    .set({
-      isOnline: true,
-      lastPingAt: now,
-      lastLat: input.lat,
-      lastLng: input.lng,
-      lastSpeedKmh: speedKmh,
-    })
-    .where(eq(riders.id, riderId));
+  // Checkpoint Postgres asynchronously/periodically (every PG_LOCATION_SYNC_INTERVAL_SEC or on offline->online transition)
+  const pgSyncKey = `${REDIS_KEYS.RIDER_PG_SYNC_PREFIX}${riderId}`;
+  const syncWindowAcquired =
+    !wasOnline ||
+    (await redis.set(pgSyncKey, '1', 'EX', config.PG_LOCATION_SYNC_INTERVAL_SEC, 'NX')) === 'OK';
 
-  // Recalculate ETA for all active orders assigned to this rider and publish Pub/Sub updates
-  const activeOrders = await db
-    .select()
-    .from(orders)
-    .where(
-      and(
-        eq(orders.assignedRiderId, riderId),
-        inArray(orders.status, ['READY', 'PICKED_UP']),
-      ),
-    );
-
-  const etaUpdates: Array<{ order_id: string; eta_seconds: number }> = [];
-
-  for (const order of activeOrders) {
-    const target =
-      order.status === 'PICKED_UP'
-        ? { lat: order.dropoffLat, lng: order.dropoffLng }
-        : { lat: order.pickupLat, lng: order.pickupLng };
-
-    const etaToTarget = estimateEtaSeconds({ lat: input.lat, lng: input.lng }, target, speedKmh, 30);
-    const totalEta =
-      order.status === 'PICKED_UP'
-        ? etaToTarget
-        : etaToTarget +
-          estimateEtaSeconds(
-            { lat: order.pickupLat, lng: order.pickupLng },
-            { lat: order.dropoffLat, lng: order.dropoffLng },
-            speedKmh,
-            60,
-          );
-
+  if (syncWindowAcquired) {
     await db
-      .update(orders)
-      .set({ etaSeconds: totalEta, updatedAt: now })
-      .where(eq(orders.id, order.id));
+      .update(riders)
+      .set({
+        isOnline: true,
+        lastPingAt: now,
+        lastLat: input.lat,
+        lastLng: input.lng,
+        lastSpeedKmh: speedKmh,
+      })
+      .where(eq(riders.id, riderId));
+  }
 
-    await publishOrderTrackEvent(order.id, {
-      order_id: order.id,
-      status: order.status,
-      payment_status: order.paymentStatus,
-      rider_id: riderId,
-      rider_location: { lat: input.lat, lng: input.lng },
-      eta_seconds: totalEta,
-      speed_kmh: speedKmh,
-      updated_at: now.toISOString(),
-    });
+  // Recalculate ETA for active orders assigned to this rider (skip Postgres query when idle)
+  const etaUpdates: Array<{ order_id: string; eta_seconds: number }> = [];
+  if (activeLoad > 0) {
+    const activeOrders = await db
+      .select()
+      .from(orders)
+      .where(
+        and(
+          eq(orders.assignedRiderId, riderId),
+          inArray(orders.status, ['READY', 'PICKED_UP']),
+        ),
+      );
 
-    etaUpdates.push({ order_id: order.id, eta_seconds: totalEta });
+    // Reconcile cached active_load if DB differs
+    if (activeOrders.length !== activeLoad) {
+      await redis.hset(metaKey, 'active_load', String(activeOrders.length));
+    }
+
+    for (const order of activeOrders) {
+      const target =
+        order.status === 'PICKED_UP'
+          ? { lat: order.dropoffLat, lng: order.dropoffLng }
+          : { lat: order.pickupLat, lng: order.pickupLng };
+
+      const etaToTarget = estimateEtaSeconds({ lat: input.lat, lng: input.lng }, target, speedKmh, 30);
+      const totalEta =
+        order.status === 'PICKED_UP'
+          ? etaToTarget
+          : etaToTarget +
+            estimateEtaSeconds(
+              { lat: order.pickupLat, lng: order.pickupLng },
+              { lat: order.dropoffLat, lng: order.dropoffLng },
+              speedKmh,
+              60,
+            );
+
+      await redis.set(
+        `${REDIS_KEYS.ORDER_LIVE_PREFIX}${order.id}`,
+        JSON.stringify({
+          lat: input.lat,
+          lng: input.lng,
+          eta_seconds: totalEta,
+          updated_at: now.toISOString(),
+        }),
+        'EX',
+        3600,
+      );
+
+      if (syncWindowAcquired) {
+        await db
+          .update(orders)
+          .set({ etaSeconds: totalEta, updatedAt: now })
+          .where(eq(orders.id, order.id));
+      }
+
+      await publishOrderTrackEvent(order.id, {
+        order_id: order.id,
+        status: order.status,
+        payment_status: order.paymentStatus,
+        rider_id: riderId,
+        rider_location: { lat: input.lat, lng: input.lng },
+        eta_seconds: totalEta,
+        speed_kmh: speedKmh,
+        updated_at: now.toISOString(),
+      });
+
+      etaUpdates.push({ order_id: order.id, eta_seconds: totalEta });
+    }
   }
 
   // Also broadcast lightweight rider telemetry to ops dashboard
@@ -128,8 +171,8 @@ export async function ingestRiderLocation(riderId: string, input: LocationPingIn
         lng: input.lng,
         speed_kmh: speedKmh,
         is_online: true,
-        active_load: rider.activeLoad,
-        capacity: rider.capacity,
+        active_load: activeLoad,
+        capacity,
         updated_at: now.toISOString(),
       },
     }),
@@ -152,6 +195,7 @@ export async function forceRiderOffline(riderId: string) {
   pipeline.zrem(REDIS_KEYS.RIDERS_GEO, riderId);
   pipeline.zrem(REDIS_KEYS.RIDERS_LAST_SEEN, riderId);
   pipeline.del(`${REDIS_KEYS.RIDER_HEARTBEAT_PREFIX}${riderId}`);
+  pipeline.hset(`${REDIS_KEYS.RIDER_META_PREFIX}${riderId}`, 'is_online', '0');
   await pipeline.exec();
 
   const [updated] = await db
@@ -192,6 +236,7 @@ export async function sweepSilentRiders(): Promise<string[]> {
     pipeline.zrem(REDIS_KEYS.RIDERS_GEO, id);
     pipeline.zrem(REDIS_KEYS.RIDERS_LAST_SEEN, id);
     pipeline.del(`${REDIS_KEYS.RIDER_HEARTBEAT_PREFIX}${id}`);
+    pipeline.hset(`${REDIS_KEYS.RIDER_META_PREFIX}${id}`, 'is_online', '0');
   }
   await pipeline.exec();
 

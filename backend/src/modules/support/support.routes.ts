@@ -17,6 +17,14 @@ export async function supportRoutes(fastify: FastifyInstance) {
         tags: ['AI Support'],
         summary: 'Grounded AI support assistant with strict DB/Redis tool-calling and ops delay classification',
         security: [{ bearerAuth: [] }],
+        body: {
+          type: 'object',
+          required: ['order_id', 'question'],
+          properties: {
+            order_id: { type: 'string', format: 'uuid' },
+            question: { type: 'string', minLength: 1, maxLength: 1000 },
+          },
+        },
       },
     },
     async (request) => {

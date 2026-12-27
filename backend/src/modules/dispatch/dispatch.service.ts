@@ -89,10 +89,19 @@ export async function processDispatchOrder(
 
   // Gather previously attempted riders for this order so we don't re-offer immediately
   const pastOffers = await db
-    .select({ riderId: dispatchOffers.riderId })
+    .select({
+      riderId: dispatchOffers.riderId,
+      status: dispatchOffers.status,
+      createdAt: dispatchOffers.createdAt,
+    })
     .from(dispatchOffers)
-    .where(eq(dispatchOffers.orderId, orderId));
-  const excludedRiderIds = new Set(pastOffers.map((p) => p.riderId));
+    .where(eq(dispatchOffers.orderId, orderId))
+    .orderBy(desc(dispatchOffers.createdAt));
+
+  // Always exclude riders who explicitly declined; exclude expired riders unless we exhausted all candidates on a later retry
+  const declinedRiderIds = new Set(pastOffers.filter((p) => p.status === 'DECLINED').map((p) => p.riderId));
+  const allPastRiderIds = new Set(pastOffers.map((p) => p.riderId));
+  const mostRecentRiderId = pastOffers[0]?.riderId ?? null;
 
   const radii = config.DISPATCH_RADII_KM;
   const currentRadiusIdx = Math.min(radiusIndex, radii.length - 1);
@@ -107,116 +116,146 @@ export async function processDispatchOrder(
     existingOrderId: string | null;
   }
 
-  let selectedCandidate: ScoredCandidate | null = null;
-  let chosenRadiusKm = radii[currentRadiusIdx];
+  interface SelectionResult {
+    candidate: ScoredCandidate;
+    radiusKm: number;
+    radiusIdx: number;
+  }
 
-  for (let rIdx = currentRadiusIdx; rIdx < radii.length; rIdx++) {
-    const radiusKm = radii[rIdx];
-    const geoCandidates = await queryNearbyRiders(order.pickupLat, order.pickupLng, radiusKm);
-    if (geoCandidates.length === 0) continue;
+  const findCandidateWithExclusion = async (
+    excluded: Set<string>,
+  ): Promise<SelectionResult | null> => {
+    for (let rIdx = currentRadiusIdx; rIdx < radii.length; rIdx++) {
+      const radiusKm = radii[rIdx];
+      const geoCandidates = await queryNearbyRiders(order.pickupLat, order.pickupLng, radiusKm);
+      if (geoCandidates.length === 0) continue;
 
-    // Check Redis heartbeats in batch
-    const heartbeatPipe = redis.pipeline();
-    for (const c of geoCandidates) {
-      heartbeatPipe.exists(`${REDIS_KEYS.RIDER_HEARTBEAT_PREFIX}${c.riderId}`);
-    }
-    const hbResults = await heartbeatPipe.exec();
-
-    const aliveCandidates = geoCandidates.filter((c, i) => {
-      const exists = Number(hbResults?.[i]?.[1] ?? 0) === 1;
-      return exists && !excludedRiderIds.has(c.riderId);
-    });
-
-    if (aliveCandidates.length === 0) continue;
-
-    const riderIds = aliveCandidates.map((c) => c.riderId);
-    const dbRiders = await db.select().from(riders).where(inArray(riders.id, riderIds));
-    const riderMap = new Map(dbRiders.map((r) => [r.id, r]));
-
-    // Fetch active orders for batching evaluation (riders with activeLoad === 1 and capacity >= 2)
-    const batchEligibleRiderIds = dbRiders
-      .filter((r) => r.isOnline && r.capacity >= 2 && r.activeLoad === 1)
-      .map((r) => r.id);
-
-    const activeOrdersByRider = new Map<string, typeof orders.$inferSelect>();
-    if (batchEligibleRiderIds.length > 0) {
-      const activeOrders = await db
-        .select()
-        .from(orders)
-        .where(
-          and(
-            inArray(orders.assignedRiderId, batchEligibleRiderIds),
-            inArray(orders.status, ['READY', 'PICKED_UP']),
-          ),
-        );
-      for (const ao of activeOrders) {
-        if (ao.assignedRiderId) {
-          activeOrdersByRider.set(ao.assignedRiderId, ao);
-        }
+      // Check Redis heartbeats in batch
+      const heartbeatPipe = redis.pipeline();
+      for (const c of geoCandidates) {
+        heartbeatPipe.exists(`${REDIS_KEYS.RIDER_HEARTBEAT_PREFIX}${c.riderId}`);
       }
-    }
+      const hbResults = await heartbeatPipe.exec();
 
-    const scored: ScoredCandidate[] = [];
-
-    for (const cand of aliveCandidates) {
-      const r = riderMap.get(cand.riderId);
-      if (!r || !r.isOnline || r.activeLoad >= r.capacity) continue;
-
-      let batchCandidate = false;
-      let batchId: string | null = null;
-      let existingOrderId: string | null = null;
-      let score = cand.distanceKm * 10; // Lower score is better
-
-      if (r.activeLoad === 1 && r.capacity >= 2) {
-        const existingOrder = activeOrdersByRider.get(r.id);
-        if (!existingOrder) continue;
-
-        const detour = computeBatchDetourKm(
-          { lat: r.lastLat ?? order.pickupLat, lng: r.lastLng ?? order.pickupLng },
-          { lat: existingOrder.pickupLat, lng: existingOrder.pickupLng },
-          { lat: existingOrder.dropoffLat, lng: existingOrder.dropoffLng },
-          existingOrder.status === 'PICKED_UP',
-          { lat: order.pickupLat, lng: order.pickupLng },
-          { lat: order.dropoffLat, lng: order.dropoffLng },
-        );
-
-        if (
-          detour.restaurantProximityKm <= config.BATCH_RESTAURANT_RADIUS_KM &&
-          detour.detourKm <= config.BATCH_MAX_DETOUR_KM
-        ) {
-          batchCandidate = true;
-          batchId = existingOrder.batchId ?? randomUUID();
-          existingOrderId = existingOrder.id;
-          // During surge, strongly favor batching to maximize city throughput!
-          const surgeBatchBonus = surgeMultiplier >= 1.2 ? 18 : 6;
-          score = cand.distanceKm * 8 + detour.detourKm * 6 - surgeBatchBonus;
-        } else {
-          // Rider is busy and detour exceeds threshold
-          continue;
-        }
-      } else {
-        // Free rider slight preference when not surging, or neutral
-        score = cand.distanceKm * 10 - (surgeMultiplier < 1.2 ? 2 : 0);
-      }
-
-      scored.push({
-        riderId: r.id,
-        distanceKm: Number(cand.distanceKm.toFixed(3)),
-        score: Number(score.toFixed(3)),
-        batchCandidate,
-        batchId,
-        existingOrderId,
+      const aliveCandidates = geoCandidates.filter((c, i) => {
+        const exists = Number(hbResults?.[i]?.[1] ?? 0) === 1;
+        return exists && !excluded.has(c.riderId);
       });
-    }
 
-    if (scored.length > 0) {
-      scored.sort((a, b) => a.score - b.score);
-      selectedCandidate = scored[0];
-      chosenRadiusKm = radiusKm;
-      radiusIndex = rIdx;
-      break;
+      if (aliveCandidates.length === 0) continue;
+
+      const riderIds = aliveCandidates.map((c) => c.riderId);
+      const dbRiders = await db.select().from(riders).where(inArray(riders.id, riderIds));
+      const riderMap = new Map(dbRiders.map((r) => [r.id, r]));
+
+      // Fetch active orders for batching evaluation (riders with activeLoad === 1 and capacity >= 2)
+      const batchEligibleRiderIds = dbRiders
+        .filter((r) => r.isOnline && r.capacity >= 2 && r.activeLoad === 1)
+        .map((r) => r.id);
+
+      const activeOrdersByRider = new Map<string, typeof orders.$inferSelect>();
+      if (batchEligibleRiderIds.length > 0) {
+        const activeOrders = await db
+          .select()
+          .from(orders)
+          .where(
+            and(
+              inArray(orders.assignedRiderId, batchEligibleRiderIds),
+              inArray(orders.status, ['READY', 'PICKED_UP']),
+            ),
+          );
+        for (const ao of activeOrders) {
+          if (ao.assignedRiderId) {
+            activeOrdersByRider.set(ao.assignedRiderId, ao);
+          }
+        }
+      }
+
+      const scored: ScoredCandidate[] = [];
+
+      for (const cand of aliveCandidates) {
+        const r = riderMap.get(cand.riderId);
+        if (!r || !r.isOnline || r.activeLoad >= r.capacity) continue;
+
+        let batchCandidate = false;
+        let batchId: string | null = null;
+        let existingOrderId: string | null = null;
+        let score = cand.distanceKm * 10; // Lower score is better
+
+        if (r.activeLoad === 1 && r.capacity >= 2) {
+          const existingOrder = activeOrdersByRider.get(r.id);
+          if (!existingOrder) continue;
+
+          const detour = computeBatchDetourKm(
+            { lat: r.lastLat ?? order.pickupLat, lng: r.lastLng ?? order.pickupLng },
+            { lat: existingOrder.pickupLat, lng: existingOrder.pickupLng },
+            { lat: existingOrder.dropoffLat, lng: existingOrder.dropoffLng },
+            existingOrder.status === 'PICKED_UP',
+            { lat: order.pickupLat, lng: order.pickupLng },
+            { lat: order.dropoffLat, lng: order.dropoffLng },
+          );
+
+          if (
+            detour.restaurantProximityKm <= config.BATCH_RESTAURANT_RADIUS_KM &&
+            detour.detourKm <= config.BATCH_MAX_DETOUR_KM
+          ) {
+            batchCandidate = true;
+            batchId = existingOrder.batchId ?? randomUUID();
+            existingOrderId = existingOrder.id;
+            // During surge, strongly favor batching to maximize city throughput!
+            const surgeBatchBonus = surgeMultiplier >= 1.2 ? 18 : 6;
+            score = cand.distanceKm * 8 + detour.detourKm * 6 - surgeBatchBonus;
+          } else {
+            // Rider is busy and detour exceeds threshold
+            continue;
+          }
+        } else {
+          // Free rider slight preference when not surging, or neutral
+          score = cand.distanceKm * 10 - (surgeMultiplier < 1.2 ? 2 : 0);
+        }
+
+        scored.push({
+          riderId: r.id,
+          distanceKm: Number(cand.distanceKm.toFixed(3)),
+          score: Number(score.toFixed(3)),
+          batchCandidate,
+          batchId,
+          existingOrderId,
+        });
+      }
+
+      if (scored.length > 0) {
+        scored.sort((a, b) => a.score - b.score);
+        return {
+          candidate: scored[0],
+          radiusKm,
+          radiusIdx: rIdx,
+        };
+      }
+    }
+    return null;
+  };
+
+  let selection = await findCandidateWithExclusion(allPastRiderIds);
+
+  // If all nearby riders have already been tried on earlier cascades, allow re-offering to previously
+  // expired riders on later retries (while still avoiding DECLINED riders and the immediately prior rider if possible)
+  if (!selection && attemptNo >= 3 && allPastRiderIds.size > 0) {
+    const softExcluded = new Set(declinedRiderIds);
+    if (mostRecentRiderId) softExcluded.add(mostRecentRiderId);
+    selection = await findCandidateWithExclusion(softExcluded);
+    if (!selection) {
+      selection = await findCandidateWithExclusion(declinedRiderIds);
     }
   }
+
+  const selectedCandidate = selection?.candidate ?? null;
+  const chosenRadiusKm = selection?.radiusKm ?? radii[currentRadiusIdx];
+  if (selection) {
+    radiusIndex = selection.radiusIdx;
+  }
+
+  const excludedRiderIds = allPastRiderIds;
 
   if (!selectedCandidate) {
     // Re-attempt after short delay if fewer than 6 cycles so new riders coming online can pick it up
@@ -476,10 +515,6 @@ export async function acceptOfferAtomic(riderId: string, offerId: string) {
 
       const expiresAt = new Date(offerRow.expires_at as string);
       if (expiresAt.getTime() <= Date.now()) {
-        await tx
-          .update(dispatchOffers)
-          .set({ status: 'EXPIRED', updatedAt: new Date() })
-          .where(eq(dispatchOffers.id, offerId));
         throw Errors.conflict('OFFER_EXPIRED', 'Offer has expired');
       }
 
@@ -626,6 +661,24 @@ export async function acceptOfferAtomic(riderId: string, offerId: string) {
       await cancelOfferTimeout(sId);
     }
 
+    // Keep Redis rider meta & live order ETA cache synced for Redis-first 5s location pings
+    await redis
+      .pipeline()
+      .hset(`${REDIS_KEYS.RIDER_META_PREFIX}${riderId}`, 'active_load', String(result.rider_active_load))
+      .set(
+        `${REDIS_KEYS.ORDER_LIVE_PREFIX}${orderId}`,
+        JSON.stringify({
+          lat: result.rider_location.lat,
+          lng: result.rider_location.lng,
+          eta_seconds: result.eta_seconds,
+          updated_at: result.updated_at,
+        }),
+        'EX',
+        3600,
+      )
+      .exec()
+      .catch(() => {});
+
     await recordAuditEvent({
       category: 'DISPATCH',
       event_type: result.batch_id ? 'OFFER_ACCEPTED_BATCHED' : 'OFFER_ACCEPTED',
@@ -654,6 +707,15 @@ export async function acceptOfferAtomic(riderId: string, offerId: string) {
 
     return result;
   } catch (err) {
+    if (err instanceof Error && err.message === 'Offer has expired') {
+      // Persist EXPIRED outside the rolled-back transaction
+      await db
+        .update(dispatchOffers)
+        .set({ status: 'EXPIRED', updatedAt: new Date() })
+        .where(and(eq(dispatchOffers.id, offerId), eq(dispatchOffers.status, 'PENDING')))
+        .catch(() => {});
+      await cancelOfferTimeout(offerId);
+    }
     const pgCode = (err as { code?: string })?.code;
     if (
       pgCode === '23505' ||

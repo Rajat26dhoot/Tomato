@@ -443,4 +443,105 @@ describe('Tomato Dispatch Engine — Race Conditions, Contract & Invariants (G1)
     const [riderInDb] = await db.select().from(riders).where(eq(riders.id, riderId));
     expect(riderInDb.isOnline).toBe(false);
   });
+
+  it('6. Concurrent Identical Idempotency Race, Late Offer Expiry Persistence & Stale Webhook Rejection', async () => {
+    const actors = await seedActors({
+      riders: 1,
+      restaurants: 1,
+      customers: 2,
+      near: { lat: 12.91, lng: 77.66 },
+    });
+
+    // 6a. 5 concurrent identical POST /api/orders with same Idempotency-Key -> all return 201 with same order ID
+    const sharedKey = `concurrent-${randomUUID()}`;
+    const orderPayload = {
+      restaurant_id: actors.restaurants[0].id,
+      total: 33.5,
+      dropoff_location: { lat: 12.92, lng: 77.67 },
+    };
+    const concurrentOrders = await Promise.all(
+      Array.from({ length: 5 }).map(() =>
+        app.inject({
+          method: 'POST',
+          url: '/api/orders',
+          headers: {
+            authorization: `Bearer ${actors.customers[0].token}`,
+            'idempotency-key': sharedKey,
+          },
+          payload: orderPayload,
+        }),
+      ),
+    );
+    expect(concurrentOrders.every((r) => r.statusCode === 201)).toBe(true);
+    const uniqueOrderIds = new Set(concurrentOrders.map((r) => r.json().id));
+    expect(uniqueOrderIds.size).toBe(1);
+
+    const orderId = concurrentOrders[0].json().id as string;
+
+    // 6b. Stale webhook timestamp (> 300s old) is rejected with 401
+    const staleTs = Math.floor(Date.now() / 1000) - 600;
+    const staleBody = JSON.stringify({
+      id: `evt_stale_${randomUUID()}`,
+      type: 'payment.succeeded',
+      data: { order_id: orderId, amount: 33.5 },
+    });
+    const staleRes = await app.inject({
+      method: 'POST',
+      url: '/api/payments/webhook',
+      headers: {
+        'content-type': 'application/json',
+        'x-signature': signWebhook(staleBody, WEBHOOK_SECRET, staleTs),
+      },
+      payload: staleBody,
+    });
+    expect(staleRes.statusCode).toBe(401);
+    expect(staleRes.json().error.code).toBe('WEBHOOK_TIMESTAMP_EXPIRED');
+
+    // 6c. Late accept after offer expires returns 409 OFFER_EXPIRED AND persists EXPIRED in DB
+    await db.update(orders).set({ status: 'READY', paymentStatus: 'PAID' }).where(eq(orders.id, orderId));
+    const [expiredOffer] = await db
+      .insert(dispatchOffers)
+      .values({
+        orderId,
+        riderId: actors.riders[0].id,
+        status: 'PENDING',
+        attemptNo: 1,
+        radiusKm: 3,
+        distanceKm: 0.2,
+        expiresAt: new Date(Date.now() - 5000),
+      })
+      .returning();
+
+    const lateAccept = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${actors.riders[0].id}/offers/${expiredOffer.id}/accept`,
+      headers: { authorization: `Bearer ${actors.riders[0].token}` },
+    });
+    expect(lateAccept.statusCode).toBe(409);
+    expect(lateAccept.json().error.code).toBe('OFFER_EXPIRED');
+
+    const [offerAfter] = await db
+      .select()
+      .from(dispatchOffers)
+      .where(eq(dispatchOffers.id, expiredOffer.id));
+    expect(offerAfter.status).toBe('EXPIRED');
+
+    // 6d. Per-user rate limiter buckets are isolated per JWT user (not collapsed to single IP)
+    const u1Res = await app.inject({
+      method: 'GET',
+      url: '/api/orders',
+      headers: { authorization: `Bearer ${actors.customers[0].token}` },
+    });
+    const u2Res = await app.inject({
+      method: 'GET',
+      url: '/api/orders',
+      headers: { authorization: `Bearer ${actors.customers[1].token}` },
+    });
+    expect(Number(u1Res.headers['x-ratelimit-remaining'])).toBeLessThan(
+      Number(u1Res.headers['x-ratelimit-limit']),
+    );
+    expect(Number(u2Res.headers['x-ratelimit-remaining'])).toBe(
+      Number(u2Res.headers['x-ratelimit-limit']) - 1,
+    );
+  });
 });

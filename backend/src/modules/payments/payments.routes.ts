@@ -22,7 +22,13 @@ export async function paymentsRoutes(fastify: FastifyInstance) {
           tags: ['Payments'],
           summary: 'HMAC-SHA256 signed payment webhook (idempotent)',
           description:
-            'Verifies X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")> on raw bytes before JSON parsing.',
+            'Verifies X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")> on raw bytes before JSON parsing. Body: {"id", "type": "payment.succeeded", "data": {"order_id", "amount"}}.',
+          headers: {
+            type: 'object',
+            properties: {
+              'x-signature': { type: 'string', description: 't=<unix>,v1=<hex>' },
+            },
+          },
         },
       },
       async (request, reply) => {

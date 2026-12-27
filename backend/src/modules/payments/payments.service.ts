@@ -56,6 +56,15 @@ export function verifyWebhookSignature(rawBody: Buffer, signatureHeader: string 
     throw Errors.unauthorized('Invalid timestamp or HMAC digest format', 'INVALID_WEBHOOK_SIGNATURE');
   }
 
+  const timestampNum = Number(timestamp);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(timestampNum) || Math.abs(nowSec - timestampNum) > config.WEBHOOK_TOLERANCE_SECONDS) {
+    throw Errors.unauthorized(
+      `Webhook timestamp outside ${config.WEBHOOK_TOLERANCE_SECONDS}s tolerance window`,
+      'WEBHOOK_TIMESTAMP_EXPIRED',
+    );
+  }
+
   const expectedHmac = createHmac('sha256', config.PAYMENT_WEBHOOK_SECRET)
     .update(`${timestamp}.`)
     .update(rawBody)

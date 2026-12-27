@@ -21,6 +21,11 @@ export async function dispatchRoutes(fastify: FastifyInstance) {
         tags: ['Dispatch'],
         summary: 'Get active (PENDING and unexpired) dispatch offers for a rider',
         security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: { id: { type: 'string', format: 'uuid' } },
+        },
       },
     },
     async (request) => {
@@ -63,6 +68,14 @@ export async function dispatchRoutes(fastify: FastifyInstance) {
         tags: ['Dispatch'],
         summary: 'Atomically accept a dispatch offer (ACID SELECT FOR UPDATE)',
         security: [{ bearerAuth: [] }],
+        params: {
+          type: 'object',
+          required: ['id', 'offerId'],
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            offerId: { type: 'string', format: 'uuid' },
+          },
+        },
       },
     },
     async (request) => {

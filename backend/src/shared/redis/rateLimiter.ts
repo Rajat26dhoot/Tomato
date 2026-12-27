@@ -30,29 +30,53 @@ function resolveRule(request: FastifyRequest): RateLimitRule | null {
 
   // Exempt payment webhooks from user rate limiting (protected by HMAC)
   if (url === '/api/payments/webhook') {
-    return { limit: 1000, windowSeconds: 60, bucket: 'webhook' };
+    return { limit: 2000, windowSeconds: 60, bucket: 'webhook' };
   }
 
-  // Generous burst limit for rider location pings (5s pings * 100 riders + tests)
+  // Generous burst limit for rider location pings (5s pings * 100+ riders + tests)
   if (url.startsWith('/api/riders/') && url.endsWith('/location')) {
-    return { limit: 2000, windowSeconds: 60, bucket: 'location' };
+    return { limit: 5000, windowSeconds: 60, bucket: 'location' };
   }
 
   // Ops polling & simulator endpoints
   if (url.startsWith('/api/ops/')) {
-    return { limit: 600, windowSeconds: 60, bucket: 'ops' };
+    return { limit: 1200, windowSeconds: 60, bucket: 'ops' };
   }
 
-  // Default API limit (generous for automated tests & high-throughput bursts)
-  return { limit: 600, windowSeconds: 60, bucket: 'default' };
+  // Default per-actor API limit (generous for automated 300-order burst evaluations)
+  return { limit: 2000, windowSeconds: 60, bucket: 'default' };
+}
+
+function extractActorIdentifier(request: FastifyRequest): string {
+  const existingUser = (request as FastifyRequest & { user?: { sub?: string } }).user;
+  if (existingUser?.sub) return existingUser.sub;
+
+  const authHeader = request.headers.authorization;
+  let token: string | undefined;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice(7).trim();
+  } else {
+    const query = request.query as { token?: string } | undefined;
+    if (query?.token) token = query.token;
+  }
+
+  if (token) {
+    try {
+      const decoded = request.server.jwt.verify<{ sub?: string }>(token);
+      if (decoded?.sub) return `user:${decoded.sub}`;
+    } catch {
+      // Invalid/expired token falls back to IP; route auth handler returns 401
+    }
+  }
+
+  return `ip:${request.ip || 'anonymous'}`;
 }
 
 export async function slidingWindowRateLimiter(request: FastifyRequest, reply: FastifyReply) {
   const rule = resolveRule(request);
   if (!rule) return;
 
-  const user = (request as FastifyRequest & { user?: { sub?: string } }).user;
-  const identifier = user?.sub || request.ip || 'anonymous';
+  const identifier = extractActorIdentifier(request);
   const key = `${REDIS_KEYS.RATE_LIMIT_PREFIX}${rule.bucket}:${identifier}`;
 
   const now = Date.now();

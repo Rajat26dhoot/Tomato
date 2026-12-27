@@ -24,11 +24,13 @@ const configSchema = z.object({
 
   JWT_SECRET: z.string().default('tomato_super_secret_jwt_key_change_in_production_2026'),
   PAYMENT_WEBHOOK_SECRET: z.string().default('whsec_aiopen_r2_test'),
+  WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().positive().default(300),
 
   ENABLE_EVAL_HOOKS: boolFromEnv(true),
   OFFER_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   RIDER_OFFLINE_MS: z.coerce.number().int().positive().default(60_000),
   SWEEPER_INTERVAL_MS: z.coerce.number().int().positive().default(5_000),
+  PG_LOCATION_SYNC_INTERVAL_SEC: z.coerce.number().int().positive().default(30),
   DISPATCH_RADII_KM: z
     .string()
     .default('3,6,12')

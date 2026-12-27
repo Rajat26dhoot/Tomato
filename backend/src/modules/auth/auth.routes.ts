@@ -26,14 +26,14 @@ const loginSchema = z.object({
 });
 
 const evalActorsSchema = z.object({
-  riders: z.number().int().min(0).max(200).default(0),
-  restaurants: z.number().int().min(0).max(100).default(0),
-  customers: z.number().int().min(0).max(200).default(0),
+  riders: z.number().int().min(0).max(500).default(0),
+  restaurants: z.number().int().min(0).max(200).default(0),
+  customers: z.number().int().min(0).max(1000).default(0),
   near: z.object({
     lat: z.number().min(-90).max(90),
     lng: z.number().min(-180).max(180),
   }),
-  rider_capacity: z.number().int().min(1).max(5).default(2),
+  rider_capacity: z.number().int().min(1).max(20).default(2),
   spread_km: z.number().positive().max(20).optional(),
 });
 
@@ -44,6 +44,19 @@ export async function authRoutes(fastify: FastifyInstance) {
       schema: {
         tags: ['Auth'],
         summary: 'Register a new user account',
+        body: {
+          type: 'object',
+          required: ['email', 'password'],
+          properties: {
+            email: { type: 'string', format: 'email' },
+            password: { type: 'string', minLength: 6 },
+            role: { type: 'string', enum: ['customer', 'restaurant', 'rider', 'admin'], default: 'customer' },
+            name: { type: 'string' },
+            lat: { type: 'number' },
+            lng: { type: 'number' },
+            capacity: { type: 'integer', minimum: 1, maximum: 20 },
+          },
+        },
       },
     },
     async (request, reply) => {
@@ -59,6 +72,14 @@ export async function authRoutes(fastify: FastifyInstance) {
       schema: {
         tags: ['Auth'],
         summary: 'Authenticate and receive a JWT token',
+        body: {
+          type: 'object',
+          required: ['email', 'password'],
+          properties: {
+            email: { type: 'string', format: 'email' },
+            password: { type: 'string' },
+          },
+        },
       },
     },
     async (request) => {
@@ -91,6 +112,25 @@ export async function authRoutes(fastify: FastifyInstance) {
         tags: ['Eval Hooks'],
         summary: 'Provision test actors (riders, restaurants, customers) with signed JWTs',
         description: 'Enabled when ENABLE_EVAL_HOOKS=true. Seeds riders online in Redis GEO with fresh heartbeat.',
+        body: {
+          type: 'object',
+          required: ['near'],
+          properties: {
+            riders: { type: 'integer', minimum: 0, maximum: 500, default: 0 },
+            restaurants: { type: 'integer', minimum: 0, maximum: 200, default: 0 },
+            customers: { type: 'integer', minimum: 0, maximum: 1000, default: 0 },
+            near: {
+              type: 'object',
+              required: ['lat', 'lng'],
+              properties: {
+                lat: { type: 'number' },
+                lng: { type: 'number' },
+              },
+            },
+            rider_capacity: { type: 'integer', minimum: 1, maximum: 20, default: 2 },
+            spread_km: { type: 'number' },
+          },
+        },
       },
     },
     async (request) => {
